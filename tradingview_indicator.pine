@@ -1,0 +1,346 @@
+// This Pine Script v5 indicator replicates the Volume Profile signal detection
+// logic from signal_detector.py directly on TradingView charts.
+//
+// It draws:
+//   - Volume Profile histogram (right-side labels)
+//   - HVN zones (green background)
+//   - LVN zones (red background)
+//   - POC line (orange dashed)
+//   - VAH / VAL lines (blue dotted)
+//   - Signal arrows (▲ long, ▼ short)
+//
+// Thresholds match the RELAXED values in signal_detector.py:
+//   hvn_mult      = 1.5   (was 3.0)
+//   lvn_mult      = 0.5   (was 0.2)
+//   lvn_prox_pct  = 2.0%  (was 0.5%)
+//   vol_mult      = 1.3×  (was 3.0×)
+//   body_ratio    = 0.25  (was 0.60)
+//
+// Usage:
+//   Pine Editor → paste → Add to chart
+//   Works on any instrument and timeframe.
+
+//@version=5
+indicator(
+    title       = "Volume Profile + Signal Detector",
+    shorttitle  = "VP+Signals",
+    overlay     = true,
+    max_lines_count   = 500,
+    max_labels_count  = 500,
+    max_boxes_count   = 500
+)
+
+// ============================================================
+// INPUTS
+// ============================================================
+
+grp_vp = "Volume Profile"
+i_profile_len  = input.int(100,  "Profile Length (bars)",   minval=20,  maxval=500, group=grp_vp)
+i_num_bins     = input.int(50,   "Number of Bins",          minval=10,  maxval=200, group=grp_vp)
+i_hvn_mult     = input.float(1.5, "HVN Multiplier",         minval=0.5, maxval=5.0, step=0.1, group=grp_vp,
+    tooltip="Bin volume > mean × this → High Volume Node. Lower = more HVNs detected.")
+i_lvn_mult     = input.float(0.5, "LVN Multiplier",         minval=0.1, maxval=1.0, step=0.1, group=grp_vp,
+    tooltip="Bin volume < mean × this → Low Volume Node. Higher = more LVNs detected.")
+i_va_pct       = input.float(70.0, "Value Area %",          minval=50.0, maxval=95.0, step=5.0, group=grp_vp)
+
+grp_sig = "Signal Filters"
+i_lvn_prox     = input.float(2.0, "LVN Proximity %",        minval=0.1, maxval=5.0, step=0.1, group=grp_sig,
+    tooltip="How close (%) price must be to LVN to qualify. Was 0.5% (too strict).")
+i_poc_prox     = input.float(1.5, "POC Proximity %",        minval=0.1, maxval=5.0, step=0.1, group=grp_sig)
+i_vol_mult     = input.float(1.3, "Min Volume Multiplier",  minval=0.5, maxval=5.0, step=0.1, group=grp_sig,
+    tooltip="Bar volume must be > mean × this. Was 3.0× (too strict).")
+i_body_min     = input.float(0.25,"Min Body Ratio",         minval=0.05, maxval=1.0, step=0.05, group=grp_sig,
+    tooltip="|close-open| / (high-low). Was 0.60 (too strict).")
+
+grp_disp = "Display"
+i_show_hvn     = input.bool(true,  "Show HVN zones",   group=grp_disp)
+i_show_lvn     = input.bool(true,  "Show LVN zones",   group=grp_disp)
+i_show_poc     = input.bool(true,  "Show POC line",    group=grp_disp)
+i_show_va      = input.bool(true,  "Show Value Area",  group=grp_disp)
+i_show_signals = input.bool(true,  "Show Signals",     group=grp_disp)
+i_label_levels = input.bool(true,  "Label VP Levels",  group=grp_disp)
+
+// ============================================================
+// VOLUME PROFILE CALCULATION
+// ============================================================
+
+// Compute over the lookback window
+var float vp_high = na
+var float vp_low  = na
+var float poc_price = na
+var float vah_price = na
+var float val_price = na
+var float mean_vol  = na
+var float[] bin_vols   = array.new_float(0)
+var float[] bin_prices = array.new_float(0)   // bin mid-prices
+var bool[]  bin_is_hvn = array.new_bool(0)
+var bool[]  bin_is_lvn = array.new_bool(0)
+
+// Recalculate on each bar (uses a fixed lookback window)
+if bar_index >= i_profile_len
+    // Determine price range over lookback
+    float ph = ta.highest(high, i_profile_len)
+    float pl = ta.lowest(low,  i_profile_len)
+    float prange = ph - pl
+
+    if prange > 0
+        float bin_size = prange / i_num_bins
+
+        // Reset arrays
+        array.clear(bin_vols)
+        array.clear(bin_prices)
+        array.clear(bin_is_hvn)
+        array.clear(bin_is_lvn)
+
+        for i = 0 to i_num_bins - 1
+            array.push(bin_vols,   0.0)
+            array.push(bin_prices, pl + (i + 0.5) * bin_size)
+            array.push(bin_is_hvn, false)
+            array.push(bin_is_lvn, false)
+
+        // Distribute volume into bins
+        float total_vol = 0.0
+        for b = 0 to i_profile_len - 1
+            float b_high  = high[b]
+            float b_low   = low[b]
+            float b_vol   = volume[b]
+            float b_range = b_high - b_low
+
+            if b_range <= 0
+                // Doji — put all volume in closest bin
+                int bin_idx = math.min(math.floor((close[b] - pl) / bin_size), i_num_bins - 1)
+                if bin_idx >= 0
+                    array.set(bin_vols, bin_idx, array.get(bin_vols, bin_idx) + b_vol)
+            else
+                for i = 0 to i_num_bins - 1
+                    float blo = pl + i * bin_size
+                    float bhi = blo + bin_size
+                    float olo = math.max(b_low, blo)
+                    float ohi = math.min(b_high, bhi)
+                    if ohi > olo
+                        float frac = (ohi - olo) / b_range
+                        array.set(bin_vols, i, array.get(bin_vols, i) + b_vol * frac)
+
+            total_vol += b_vol
+
+        mean_vol    := total_vol / i_num_bins
+        float hvn_thresh = mean_vol * i_hvn_mult
+        float lvn_thresh = mean_vol * i_lvn_mult
+
+        // Tag HVN / LVN
+        int   poc_idx   = 0
+        float poc_vol   = 0.0
+        for i = 0 to i_num_bins - 1
+            float v = array.get(bin_vols, i)
+            array.set(bin_is_hvn, i, v > hvn_thresh)
+            array.set(bin_is_lvn, i, v < lvn_thresh and v > 0)
+            if v > poc_vol
+                poc_vol := v
+                poc_idx := i
+
+        poc_price := array.get(bin_prices, poc_idx)
+        vp_high   := ph
+        vp_low    := pl
+
+        // Value area: expand from POC until capturing i_va_pct % of total
+        int   vah_idx    = poc_idx
+        int   val_idx    = poc_idx
+        float va_vol     = poc_vol
+        float va_target  = total_vol * (i_va_pct / 100.0)
+
+        while va_vol < va_target
+            float above_v = vah_idx + 1 < i_num_bins ? array.get(bin_vols, vah_idx + 1) : 0.0
+            float below_v = val_idx  - 1 >= 0        ? array.get(bin_vols, val_idx  - 1) : 0.0
+
+            if above_v == 0 and below_v == 0
+                break
+            if above_v >= below_v and vah_idx + 1 < i_num_bins
+                vah_idx += 1
+                va_vol  += above_v
+            else if val_idx - 1 >= 0
+                val_idx -= 1
+                va_vol  += below_v
+            else
+                vah_idx += 1
+                va_vol  += above_v
+
+        float bs = prange / i_num_bins
+        vah_price := vp_low + (vah_idx + 1) * bs
+        val_price := vp_low + val_idx * bs
+
+// ============================================================
+// DRAW VP LEVELS (only on last bar to avoid redrawing every tick)
+// ============================================================
+
+if barstate.islast and bar_index >= i_profile_len and not na(vp_high)
+    float bs = (vp_high - vp_low) / i_num_bins
+
+    // Clear previous drawings — we use box/line objects that auto-clear
+    // via max_boxes_count limit (LIFO), so no explicit delete needed.
+
+    for i = 0 to i_num_bins - 1
+        float blo = vp_low  + i * bs
+        float bhi = blo + bs
+        bool  hvn = array.get(bin_is_hvn, i)
+        bool  lvn = array.get(bin_is_lvn, i)
+
+        if i_show_hvn and hvn
+            box.new(
+                left=bar_index - i_profile_len, right=bar_index,
+                top=bhi, bottom=blo,
+                bgcolor=color.new(color.green, 88),
+                border_color=color.new(color.green, 80),
+                border_width=0
+            )
+
+        if i_show_lvn and lvn
+            box.new(
+                left=bar_index - i_profile_len, right=bar_index,
+                top=bhi, bottom=blo,
+                bgcolor=color.new(color.red, 88),
+                border_color=color.new(color.red, 80),
+                border_width=0
+            )
+
+    // POC line
+    if i_show_poc and not na(poc_price)
+        line.new(
+            x1=bar_index - i_profile_len, y1=poc_price,
+            x2=bar_index + 5,             y2=poc_price,
+            color=color.orange, width=2, style=line.style_dashed
+        )
+        if i_label_levels
+            label.new(
+                x=bar_index + 5, y=poc_price,
+                text="POC " + str.tostring(poc_price, "#.##"),
+                color=color.new(color.orange, 85),
+                textcolor=color.orange, style=label.style_label_left, size=size.small
+            )
+
+    // VAH / VAL lines
+    if i_show_va and not na(vah_price)
+        line.new(
+            x1=bar_index - i_profile_len, y1=vah_price,
+            x2=bar_index + 5,             y2=vah_price,
+            color=color.new(#3f88c5, 60), width=1, style=line.style_dotted
+        )
+        line.new(
+            x1=bar_index - i_profile_len, y1=val_price,
+            x2=bar_index + 5,             y2=val_price,
+            color=color.new(#3f88c5, 60), width=1, style=line.style_dotted
+        )
+        if i_label_levels
+            label.new(
+                x=bar_index + 5, y=vah_price,
+                text="VAH " + str.tostring(vah_price, "#.##"),
+                color=color.new(#3f88c5, 85), textcolor=#3f88c5,
+                style=label.style_label_left, size=size.tiny
+            )
+            label.new(
+                x=bar_index + 5, y=val_price,
+                text="VAL " + str.tostring(val_price, "#.##"),
+                color=color.new(#3f88c5, 85), textcolor=#3f88c5,
+                style=label.style_label_left, size=size.tiny
+            )
+
+// ============================================================
+// SIGNAL DETECTION (real-time, on every bar)
+// ============================================================
+
+bool sig_long  = false
+bool sig_short = false
+string sig_reason = ""
+
+if bar_index >= i_profile_len and not na(poc_price) and not na(mean_vol)
+    float bar_rng   = high - low
+    float body      = math.abs(close - open)
+    float body_ratio = bar_rng > 0 ? body / bar_rng : 0.0
+    float vol_ratio  = mean_vol > 0 ? volume / mean_vol : 0.0
+
+    bool vol_ok  = vol_ratio  >= i_vol_mult
+    bool body_ok = body_ratio >= i_body_min
+
+    // --- LVN rejection ---
+    if i_show_signals and array.size(bin_is_lvn) > 0
+        float bs = (vp_high - vp_low) / i_num_bins
+        for i = 0 to array.size(bin_is_lvn) - 1
+            if array.get(bin_is_lvn, i)
+                float lvn_mid = array.get(bin_prices, i)
+                float dist_low  = math.abs(low  - lvn_mid) / close
+                float dist_high = math.abs(high - lvn_mid) / close
+                float prox = i_lvn_prox / 100.0
+
+                if dist_low <= prox and close > open and vol_ok and body_ok
+                    sig_long  := true
+                    sig_reason := "LVN Long @ " + str.tostring(lvn_mid, "#.##")
+
+                if dist_high <= prox and close < open and vol_ok and body_ok
+                    sig_short := true
+                    sig_reason := "LVN Short @ " + str.tostring(lvn_mid, "#.##")
+
+    // --- POC test ---
+    if i_show_signals and not na(poc_price)
+        float poc_dist = math.abs(close - poc_price) / close
+        float prox = i_poc_prox / 100.0
+        if poc_dist <= prox and vol_ok and body_ok
+            if close >= poc_price and close > open
+                sig_long  := true
+                sig_reason := "POC Support @ " + str.tostring(poc_price, "#.##")
+            if close < poc_price and close < open
+                sig_short := true
+                sig_reason := "POC Resistance @ " + str.tostring(poc_price, "#.##")
+
+// ============================================================
+// PLOTS
+// ============================================================
+
+// Signal arrows
+plotshape(
+    i_show_signals and sig_long,
+    title="Long Signal", location=location.belowbar,
+    style=shape.triangleup, size=size.small, color=color.new(color.green, 0),
+    text="", textcolor=color.white
+)
+plotshape(
+    i_show_signals and sig_short,
+    title="Short Signal", location=location.abovebar,
+    style=shape.triangledown, size=size.small, color=color.new(color.red, 0),
+    text="", textcolor=color.white
+)
+
+// Signal labels with reason text
+if i_show_signals and sig_long and barstate.isconfirmed
+    label.new(
+        x=bar_index, y=low * 0.9985,
+        text=sig_reason, style=label.style_label_up,
+        color=color.new(color.green, 70), textcolor=color.white, size=size.tiny
+    )
+
+if i_show_signals and sig_short and barstate.isconfirmed
+    label.new(
+        x=bar_index, y=high * 1.0015,
+        text=sig_reason, style=label.style_label_down,
+        color=color.new(color.red, 70), textcolor=color.white, size=size.tiny
+    )
+
+// Info table (top-right)
+var table info_tbl = table.new(position.top_right, 2, 6, bgcolor=color.new(color.black, 75), border_width=1)
+if barstate.islast
+    table.cell(info_tbl, 0, 0, "POC",      text_color=color.orange, text_size=size.small)
+    table.cell(info_tbl, 1, 0, na(poc_price) ? "—" : str.tostring(poc_price, "#.##"),
+               text_color=color.orange, text_size=size.small)
+    table.cell(info_tbl, 0, 1, "VAH",      text_color=#3f88c5, text_size=size.small)
+    table.cell(info_tbl, 1, 1, na(vah_price) ? "—" : str.tostring(vah_price, "#.##"),
+               text_color=#3f88c5, text_size=size.small)
+    table.cell(info_tbl, 0, 2, "VAL",      text_color=#3f88c5, text_size=size.small)
+    table.cell(info_tbl, 1, 2, na(val_price) ? "—" : str.tostring(val_price, "#.##"),
+               text_color=#3f88c5, text_size=size.small)
+    table.cell(info_tbl, 0, 3, "LVN prox", text_color=color.silver, text_size=size.small)
+    table.cell(info_tbl, 1, 3, str.tostring(i_lvn_prox, "#.#") + "%",
+               text_color=color.silver, text_size=size.small)
+    table.cell(info_tbl, 0, 4, "Vol mult", text_color=color.silver, text_size=size.small)
+    table.cell(info_tbl, 1, 4, str.tostring(i_vol_mult, "#.##") + "×",
+               text_color=color.silver, text_size=size.small)
+    table.cell(info_tbl, 0, 5, "Body min", text_color=color.silver, text_size=size.small)
+    table.cell(info_tbl, 1, 5, str.tostring(i_body_min, "#.##"),
+               text_color=color.silver, text_size=size.small)
